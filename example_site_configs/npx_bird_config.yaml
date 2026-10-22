@@ -43,3 +43,7 @@ sessions:
     gate: '0'
     triggers: start,end
     probes: [0]
+  Choc57_d2.0:
+    gate: '0'
+    triggers: start,end
+    probes: [0]

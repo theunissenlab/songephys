@@ -83,6 +83,10 @@ class RunCatGT(NPXTask):
         s = cfg.session(self.session)
         df = raw_file_table(cfg.raw_run_dir(self.session), s['run_g'], run.probe)
         df.to_csv(run.raw_files_csv(), index=False)
+        # keep a copy of the NCAF live outputs with the processed data for the same reason
+        ncaf_raw = cfg.raw_run_dir(self.session) / cfg['ncaf']['subdir']
+        if ncaf_raw.exists():
+            shutil.copytree(ncaf_raw, run.dir / cfg['ncaf']['subdir'], dirs_exist_ok=True)
 
 
 def meta_to_ks_probe(ap_meta):

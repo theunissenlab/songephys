@@ -61,7 +61,8 @@ syllable code bits.
 | name | contents |
 |---|---|
 | `syllables` | online syllable detections decoded from lines 5-6. `start_time` = code pulse onset, `code` = bit5 + 2·bit6 (1-3). The code is emitted at syllable onset, just before the matching `sound_threshold` pulse rises: `sound_onset`/`sound_offset` give that pulse and `stop_time` = `sound_offset` |
-| `ncaf_trials` | the NCAF hub table, one row per `decisions.log` decision (all of them; `recorded=False` and NaN times if the syllable fell between saved trigger files). Has `code`, `mode`, `count` (logged), `window_count` (recounted from `spikeTimes.txt`), `threshold`, `triggered`, `closed`, counting window, ragged `spike_times` (online spikes −50…+250 ms, ms relative to onset), `spikes_logged`, ragged `spikes_ms`/`sub_counts`/`pair_counts`, `decision_time`, `pulse_time`/`pulse_ms`, and links `syllable` → `intervals/syllables` and `feedback_event` → `processing/ncaf/feedback_events`. `stop_time` = decision time |
+| `ncaf_sessions` | one row per NCAF session (`ncaf_outs` subfolder), oldest first: `ncaf_session` label, `folder`, first/last logged imec sample and `acq_start_min`/`acq_stop_min`, `target_code`, `mode`, counting window, filter `template`, `target_unit` (row in `units`), `logs_total_count`, counts of decisions/feedback/blanked/online spikes, and `settings` (the session's `session.yaml` as JSON, if NCAF wrote one). `start_time`/`stop_time` span the session's logged events that fall inside the recording |
+| `ncaf_trials` | the NCAF hub table, one row per `decisions.log` decision across all sessions (all of them; `recorded=False` and NaN times if the syllable fell between saved trigger files). Has `ncaf_session`, `code`, `mode`, `closed` (`complete` = window elapsed and decided; `shutdown` = NCAF stopped mid-window; `blanked` = detection discarded right after a feedback pulse, with `ms_after_pulse` and no count), `count` (logged), `total_count` (logged by the newer count rule, NaN otherwise), `window_count` (recounted from `spikeTimes.txt`), `threshold`, `triggered`, `closed`, counting window, ragged `spike_times` (online spikes −50…+250 ms, ms relative to onset), `spikes_logged`, ragged `spikes_ms`/`sub_counts`/`pair_counts`, `decision_time`, `pulse_time`/`pulse_ms`, and links `syllable` → `intervals/syllables` and `feedback_event` → `processing/ncaf/feedback_events`. `stop_time` = decision time |
 | `recording_segments` | contiguous recorded stretches: tcat start/stop, trigger file range, `acq_time` (s since acquisition start), absolute first samples, `file_create_time` |
 | `unit_intervals` | valid (active) periods per unit, same method as the Intan files |
 
@@ -94,13 +95,18 @@ description), `template` (Kilosort template on the same channels).
 | `metadata/ni_clock_pieces` | per trigger file: sync edges paired and the imec→NI offset |
 | `metadata/sync_edges` | raw sync edge times in each tcat stream |
 | `metadata/pipeline_params` | CatGT command line, sample rates, KS settings, clock, full config |
-| `ncaf/online_spike_events` | every live-detected target spike (`spikeTimes.txt`): NI `timestamp`, `recorded`, `imec_sample`, link `trial` → `ncaf_trials` (trial whose −50…+250 ms window contains it), `trial_latency_ms`, `in_count_window`, `in_spikes_ms`, link `matched_unit` → `units` (selected target unit has a spike within ±0.5 ms), `matched_lag_ms` |
-| `ncaf/feedback_events` | one row per feedback delivery, merged from the NI feedback TTL line, XA1 noise bursts and NCAF TRIGGER lines (matched within 5 ms): `timestamp`, `recorded`, `on_ttl`/`on_xa1`/`in_ncaf_log`, link `ttl_event` → `ttl_events`, `ttl_onset`/`ttl_duration`, `xa1_onset`/`xa1_offset`/`xa1_vol_db`, `logged_pulse_time`/`logged_pulse_ms`, `pulse_imec_sample` |
-| `ncaf/target_unit_candidates` | top 5 offline units scored against the online spikes: link `unit` → `units`, `kilosort_id`, `score` = (match − chance)/(1 − chance), `match_frac`, `chance`, `dist_um` from the filter channels, `median_lag_ms`, `selected` |
-| `ncaf/syllable_times` | `syllableTimes.txt` (all online syllable detections) with NI `timestamp`, `recorded`, link `syllable` → `intervals/syllables` |
-| `ncaf/params` | `filters/*.bin`: template id **in the baseline sort the filter was built from** (not this session's Kilosort id), channels, threshold, CAR shank, filter weights |
+| `ncaf/online_spike_events` | every live-detected target spike (`spikeTimes.txt` of every session): NI `timestamp`, `recorded`, `imec_sample`, `ncaf_session`, link `trial` → `ncaf_trials` (trial of the same session whose −50…+250 ms window contains it), `trial_latency_ms`, `in_count_window`, `in_spikes_ms`, link `matched_unit` → `units` (the session's selected target unit has a spike within ±0.5 ms), `matched_lag_ms` |
+| `ncaf/feedback_events` | one row per feedback delivery, merged from the NI feedback TTL line, XA1 noise bursts and NCAF TRIGGER lines (matched within 5 ms): `timestamp`, `recorded`, `on_ttl`/`on_xa1`/`in_ncaf_log`, link `ttl_event` → `ttl_events`, `ttl_onset`/`ttl_duration`, `xa1_onset`/`xa1_offset`/`xa1_vol_db`, `logged_pulse_time`/`logged_pulse_ms`, `pulse_imec_sample`, `ncaf_session` |
+| `ncaf/target_unit_candidates` | per session, the top 5 offline units scored against that session's online spikes: `ncaf_session`, `rank`, link `unit` → `units`, `kilosort_id`, `score` = (match − chance)/(1 − chance), `match_frac`, `chance`, `dist_um` from the filter channels, `median_lag_ms`, `selected`, `selected_without_filter` (session had no filter files, so chosen by score alone) |
+| `ncaf/syllable_times` | `syllableTimes.txt` of every session (all online syllable detections) with NI `timestamp`, `recorded`, `ncaf_session`, link `syllable` → `intervals/syllables` |
+| `ncaf/params` | one row per session from `filters/*.bin` (`template` -1 and empty arrays if a session has none): `ncaf_session`, template id **in the baseline sort the filter was built from** (not this session's Kilosort id), channels, threshold, CAR shank, filter weights |
 
-NCAF tables are read from `{raw_dir}/{run}_g{gate}/ncaf_outs` and are built with
+NCAF tables are read from `{raw_dir}/{run}_g{gate}/ncaf_outs`, falling back to the copy that
+`npx-sort` keeps in the processed CatGT folder once raw data is cleared. `ncaf_outs` holds either
+one session's files directly or one subfolder per session; sessions are ordered by their first
+logged sample (not folder name), and each is parsed with its own counting window, filter and
+target unit. An optional `session.yaml` in a session folder is stored in `ncaf_sessions.settings`.
+They are built with
 the units (they link to them), so `npx-gen-nwb --no-units` skips them and
 `npx-add-units --clear-old-units` rebuilds them.
 

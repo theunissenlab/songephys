@@ -136,10 +136,15 @@ class BirdConfig(object):
         return run.ks_dir(self.data['kilosort']['output_name'].format(probe=run.probe))
 
     def ncaf_dir(self, name):
+        """NCAF outputs: per-session override, else the raw run's copy, else the copy npx-sort
+        keeps in the processed CatGT folder (so it still works after raw data is cleared)."""
         s = self.session(name)
         if s.get('ncaf_dir'):
             return Path(s['ncaf_dir'])
-        return self.raw_run_dir(name) / self.data['ncaf']['subdir']
+        raw = self.raw_run_dir(name) / self.data['ncaf']['subdir']
+        if raw.exists():
+            return raw
+        return self.catgt_run(name).dir / self.data['ncaf']['subdir']
 
     def nwb_path(self, name):
         return Path(self.data['nwb_dir']) / f'{name}.nwb'

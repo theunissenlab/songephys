@@ -549,7 +549,8 @@ def clear_units(nwb_path):
             nwb.units.reset_parent()
             nwb.fields['units'] = None
         for coll, name in ((nwb.acquisition, 'unit_waveforms'), (nwb.intervals, 'unit_intervals'),
-                           (nwb.intervals, 'ncaf_trials'), (nwb.processing, 'ncaf')):
+                           (nwb.intervals, 'ncaf_trials'), (nwb.intervals, 'ncaf_sessions'),
+                           (nwb.processing, 'ncaf')):
             if name in coll:
                 coll[name].reset_parent()
                 coll.pop(name)
