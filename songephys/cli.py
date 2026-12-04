@@ -812,6 +812,60 @@ def apply_channel_metadata(native_names, current_names, metadata):
 def read_rhd_settings(settings_path):
     parse_settings_file(settings_path)
 
+
+# ---------------------------------------------------------------------------
+# Neuropixels (SpikeGLX): one bird config per bird, one NWB per session
+# ---------------------------------------------------------------------------
+
+def _npx_sessions(config, sessions):
+    from songephys.npx.config import BirdConfig
+    return list(sessions) if sessions else BirdConfig(config).sessions
+
+
+@click.command("npx-sort", help="Run CatGT, Kilosort 4 and NI-clock alignment for Neuropixels sessions in a bird config")
+@click.argument("config", type=click.Path(exists=True))
+@click.option("-s", "--session", "sessions", multiple=True, help="session(s) in the config (default: all)")
+def npx_sort(config, sessions):
+    import luigi
+    from songephys.npx.sort import SortSession
+    config = os.path.abspath(config)
+    luigi.build([SortSession(config=config, session=s) for s in _npx_sessions(config, sessions)], local_scheduler=True)
+
+
+@click.command("npx-gen-nwb", help="Build NWB files (NI signals, syllables, NCAF, units) for Neuropixels sessions")
+@click.argument("config", type=click.Path(exists=True))
+@click.option("-s", "--session", "sessions", multiple=True, help="session(s) in the config (default: all)")
+@click.option("--no-units", is_flag=True, help="skip adding sorted units (and the NCAF tables, which link to units)")
+def npx_gen_nwb(config, sessions, no_units):
+    import luigi
+    from songephys.npx.nwb import GenerateNPXNWB, AddNPXSortedUnits
+    config = os.path.abspath(config)
+    tasks = []
+    for s in _npx_sessions(config, sessions):
+        tasks.append(GenerateNPXNWB(config=config, session=s))
+        if not no_units:
+            tasks.append(AddNPXSortedUnits(config=config, session=s))
+    luigi.build(tasks, local_scheduler=True)
+
+
+@click.command("npx-add-units", help="Add (or replace) sorted units in existing Neuropixels NWB files")
+@click.argument("config", type=click.Path(exists=True))
+@click.option("-s", "--session", "sessions", multiple=True, help="session(s) in the config (default: all)")
+@click.option("--clear-old-units", is_flag=True, help="remove existing units, waveforms, unit intervals and NCAF tables first")
+def npx_add_units(config, sessions, clear_old_units):
+    import luigi
+    from songephys.npx.config import BirdConfig
+    from songephys.npx.nwb import AddNPXSortedUnits, clear_units
+    config = os.path.abspath(config)
+    cfg = BirdConfig(config)
+    sessions = _npx_sessions(config, sessions)
+    if clear_old_units:
+        for s in sessions:
+            if os.path.exists(cfg.nwb_path(s)):
+                clear_units(str(cfg.nwb_path(s)))
+    luigi.build([AddNPXSortedUnits(config=config, session=s) for s in sessions], local_scheduler=True)
+
+
 cli.add_command(info)
 cli.add_command(rhd_header)
 cli.add_command(wav_info)
@@ -830,6 +884,9 @@ cli.add_command(gen_filelists)
 cli.add_command(read_rhd_settings)
 cli.add_command(runpipelinejob)
 cli.add_command(update_filelist)
+cli.add_command(npx_sort)
+cli.add_command(npx_gen_nwb)
+cli.add_command(npx_add_units)
 # cli.add_command(rhd)
 
 if __name__ == "__main__":
