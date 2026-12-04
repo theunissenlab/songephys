@@ -575,6 +575,49 @@ def addsortedunits(site_dir,_dir,clear_old_units):
                     AddUnitValidIntervals(site_dir=site_dir, kilosort_dir=_dir),
                     AddUnitWaveforms(site_dir=site_dir, kilosort_dir=_dir)], local_scheduler=True)
 
+@click.command("add-hq-audio")
+@click.argument("site_dir", type=click.Path(exists=True))
+def add_hq_audio(site_dir):
+    """Add FeedbackPlease's high-rate song audio (and its soundsep segments) to the site NWB"""
+    import luigi
+    from songephys.pipeline.hq_audio_task import AddHQAudioNWB
+    _check_tmax(site_dir)
+    luigi.build([AddHQAudioNWB(site_dir=site_dir)], local_scheduler=True)
+
+@click.command("audio-only-nwb")
+@click.argument("audio_dir", type=click.Path(exists=True))
+@click.argument("nwb_path", type=click.Path())
+@click.option("--description", default="FeedbackPlease audio only (no ephys)", help="session_description")
+@click.option("--subject", default=None, help="subject_id, e.g. Turq48m")
+@click.option("--notes-file", type=click.Path(exists=True), default=None, help="text file stored as the NWB notes")
+@click.option("--soundsep-dir", default="auto",
+              help="soundsep project of the WAVs (from FeedbackPlease 'Make soundsep project'); "
+                   "default: <recording>/soundsep if present; 'none' = no segments")
+def audio_only_nwb(audio_dir, nwb_path, description, subject, notes_file, soundsep_dir):
+    """NWB from FeedbackPlease recordings alone (no Intan): audio_hq, its files table and the event log"""
+    from songephys.pipeline import hq_audio
+    notes = open(notes_file).read() if notes_file else None
+    ss = None if str(soundsep_dir).lower() == "none" else soundsep_dir
+    files, ttl, _, t_ref, n_seg = hq_audio.make_audio_only_nwb(audio_dir, nwb_path, description, subject, notes,
+                                                              soundsep_dir=ss)
+    on = files[files.in_recording]
+    print("%s: time 0 = %s; %d of %d WAVs on disk (%.0f min of song); %d segments; ttl_events: %s" % (
+        nwb_path, t_ref, len(on), len(files), (on.stop_time - on.start_time).sum() / 60, n_seg,
+        dict(ttl.name.value_counts())))
+
+@click.command("add-soundsep-segments")
+@click.argument("nwb_path", type=click.Path(exists=True))
+@click.argument("soundsep_dir", type=click.Path(exists=True))
+@click.option("--soundsep-channel", default="0",
+              help="channel of acquisition/audio (audio_hq if none) for intervals/soundsep_segments; 'none' = don't write it")
+def add_soundsep_segments(nwb_path, soundsep_dir, soundsep_channel):
+    """Add a soundsep project's segments to an NWB that already has audio_hq (no audio rewrite)"""
+    from songephys.pipeline import hq_audio
+    ch = None if str(soundsep_channel).lower() == "none" else int(soundsep_channel)
+    n, n_dup, n_all, viewed = hq_audio.add_soundsep_segments(nwb_path, soundsep_dir, soundsep_channel=ch)
+    print("%s: %d of %d segments written to intervals/audio_hq_segments (%d pre-roll duplicates merged); "
+          "soundsep view %s" % (nwb_path, n, n_all, n_dup, "written" if viewed else "not written"))
+
 @click.command("run-pipeline-job")
 @click.argument("module")
 @click.argument("job_name")
@@ -826,6 +869,9 @@ cli.add_command(sortsinglesite)
 cli.add_command(addsortedunits)
 cli.add_command(gennwb)
 cli.add_command(add_ripples)
+cli.add_command(add_hq_audio)
+cli.add_command(audio_only_nwb)
+cli.add_command(add_soundsep_segments)
 cli.add_command(gen_filelists)
 cli.add_command(read_rhd_settings)
 cli.add_command(runpipelinejob)
