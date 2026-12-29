@@ -102,6 +102,22 @@ STIM_ARTIFACT_DEFAULTS = dict(
     extra_artifacts_s=(),
     extra_artifact_search_ms=100.0,
     extra_artifact_ms_after=1.0,
+    # auto_artifacts: scan the whole recording for probe-wide jumps with no TTL
+    # (e.g. the stimulator being connected or its polarity switched between bouts)
+    # and treat each like an extra_artifacts_s entry. A jump is a sample where the
+    # median over channels of the sample-to-sample change reaches
+    # auto_artifact_jump_uv; stimulation pulses move it by ~1-2 mV, spikes and LFP by
+    # a few uV. Jumps within auto_artifact_exclude_ms of a TTL are the pulses
+    # themselves and are skipped; jumps less than auto_artifact_merge_ms apart are one
+    # event (a bouncing switch), blanked from the first jump to the last, with the
+    # tail after the last fitted like a pulse. On Sapp42m site 4 the gaps inside a
+    # bouncing switch were <= 18 ms and separate events >= 146 ms apart; a wider merge
+    # gap blanks the clean data between two events.
+    auto_artifacts=True,
+    auto_artifact_jump_uv=500.0,
+    auto_artifact_exclude_ms=5.0,
+    auto_artifact_merge_ms=50.0,
+    auto_artifact_chunk_s=30.0,
 )
 
 
@@ -123,7 +139,7 @@ def get_stim_artifact_config(site_config=None, project_config=None):
                 warnings.warn("Unknown stim_artifact config key %r ignored" % k)
                 continue
             cfg[k] = v
-    for k in ("enabled", "blank_undelivered", "adaptive_blank", "subtract_tail"):
+    for k in ("enabled", "blank_undelivered", "adaptive_blank", "subtract_tail", "auto_artifacts"):
         cfg[k] = bool(cfg[k])
     cfg["extra_blank_s"] = parse_extra_blank_s(cfg["extra_blank_s"])
     cfg["extra_artifacts_s"] = parse_extra_artifacts_s(cfg["extra_artifacts_s"])
@@ -188,6 +204,76 @@ def find_extra_artifacts(read_traces, cfg, fs, n_samples):
             continue
         onsets.append(int(onset)); scores.append(score); approx.append(float(t))
     return np.asarray(onsets, dtype=np.int64), np.asarray(scores, dtype=float), approx
+
+
+def probe_jump_trace(x):
+    """Median over channels of the absolute sample-to-sample change of (T, C) traces -> (T-1,)
+
+    A stimulation-like artefact moves every channel at once, so the median is large;
+    spikes, LFP and single bad channels barely move it.
+    """
+    x = np.asarray(x)
+    d = np.abs(np.diff(x.astype(np.int32 if x.dtype.kind in "iu" else np.float64), axis=0))
+    return np.median(d, axis=1)
+
+
+def find_untriggered_jumps(read_traces, fs, n_samples, cfg, gain_uv=1.0, ttl_frames=(),
+                           progress=None):
+    """Scan the whole recording for probe-wide jumps that have no TTL (``auto_artifacts``)
+
+    Typically the transient when the stimulator is connected, disconnected or its
+    polarity switched between bouts. A jump is a sample where the median over channels
+    of the sample-to-sample change reaches ``auto_artifact_jump_uv``. Jumps within
+    ``auto_artifact_exclude_ms`` of a TTL edge (the pulses themselves) are ignored, and
+    jumps less than ``auto_artifact_merge_ms`` apart form one event (a bouncing switch).
+
+    read_traces : callable(start, stop) -> (T, C) raw amplifier data (counts; times gain_uv = uV)
+    ttl_frames : TTL rising edges (with offset) to exclude
+
+    Returns a dict of arrays, one entry per event: ``first_frame`` (first sample after
+    the first jump), ``last_frame`` (first sample after the start of the last jump),
+    ``peak_uv`` (largest median jump) and ``n_jumps`` (above-threshold samples).
+    """
+    thr = float(cfg["auto_artifact_jump_uv"]) / float(gain_uv)
+    chunk = max(int(round(float(cfg["auto_artifact_chunk_s"]) * fs)), 2)
+    excl = int(round(float(cfg["auto_artifact_exclude_ms"]) * fs / 1e3))
+    merge = int(round(float(cfg["auto_artifact_merge_ms"]) * fs / 1e3))
+    ttl = np.sort(np.asarray(ttl_frames, dtype=np.int64))
+    hits, peaks = [], []
+    for a in range(0, int(n_samples) - 1, chunk):
+        b = min(int(n_samples), a + chunk + 1)          # one sample of overlap so no diff is missed
+        d = probe_jump_trace(read_traces(a, b))
+        k = np.nonzero(d >= thr)[0]
+        if len(k):
+            hits.append(a + k + 1)                        # sample after the jump
+            peaks.append(d[k])
+        if progress is not None:
+            progress(b, n_samples)
+    out = dict(first_frame=np.zeros(0, np.int64), last_frame=np.zeros(0, np.int64),
+               peak_uv=np.zeros(0), n_jumps=np.zeros(0, np.int64))
+    if not hits:
+        return out
+    f, p = np.concatenate(hits), np.concatenate(peaks).astype(float)
+    if len(ttl) and excl >= 0:
+        i = np.searchsorted(ttl, f)
+        near = np.zeros(len(f), bool)
+        for j in (i - 1, i):
+            ok = (j >= 0) & (j < len(ttl))
+            near[ok] |= np.abs(f[ok] - ttl[j[ok]]) <= excl
+        f, p = f[~near], p[~near]
+    if not len(f):
+        return out
+    groups = np.split(np.arange(len(f)), np.nonzero(np.diff(f) > merge)[0] + 1)
+    last = []
+    for g in groups:
+        # start of the last run of consecutive above-threshold samples
+        runs = np.nonzero(np.diff(f[g]) > 1)[0]
+        last.append(f[g][runs[-1] + 1] if len(runs) else f[g][0])
+    out.update(first_frame=np.array([f[g[0]] for g in groups], np.int64),
+               last_frame=np.array(last, np.int64),
+               peak_uv=np.array([p[g].max() * gain_uv for g in groups]),
+               n_jumps=np.array([len(g) for g in groups], np.int64))
+    return out
 
 
 def parse_extra_blank_s(value):
@@ -555,10 +641,15 @@ def blank_and_filter_chunk(read_traces, n_samples, start, stop, windows, sos, ma
 # ---------------------------------------------------------------------------
 
 def build_stim_events(rising, falling, fs, n_samples, cfg, score=None, peak_uv=None,
-                      digital_bit=None, extra_artifacts=None):
+                      digital_bit=None, extra_artifacts=None, auto_artifacts=None):
     """Assemble the stim-events dict saved by DetectStimEvents
 
     extra_artifacts : optional (onset_frames, scores, approx_s) from ``find_extra_artifacts``
+    auto_artifacts : optional dict from ``find_untriggered_jumps``. Each event is added
+        to the extra artefacts at its last jump (blank + tail fit like a pulse); events
+        with several jumps are also blanked on every channel from ms_before before the
+        first jump to the last. Events within auto_artifact_merge_ms of an
+        extra_artifacts_s jump are left to that entry.
     """
     rising = np.asarray(rising, dtype=np.int64)
     falling = np.asarray(falling, dtype=np.int64)
@@ -573,8 +664,35 @@ def build_stim_events(rising, falling, fs, n_samples, cfg, score=None, peak_uv=N
     ea_onset, ea_score, ea_approx = extra_artifacts if (extra_artifacts is not None and cfg["enabled"]) \
         else (np.zeros(0, np.int64), np.zeros(0), [])
     ea_onset = np.asarray(ea_onset, dtype=np.int64)
+    ea_score = np.asarray(ea_score, dtype=float)
+    ea_approx = [float(x) for x in ea_approx]
+    ea_source = ["manual"] * len(ea_onset)
+    aa = {k: np.asarray((auto_artifacts or {}).get(k, []))
+          for k in ("first_frame", "last_frame", "peak_uv", "n_jumps")}
+    keep = np.ones(len(aa["first_frame"]), bool)
+    if cfg["enabled"] and len(keep) and len(ea_onset):
+        merge_n = int(round(float(cfg["auto_artifact_merge_ms"]) * fs / 1e3))
+        for i, (a, b) in enumerate(zip(aa["first_frame"], aa["last_frame"])):
+            keep[i] = not np.any((ea_onset >= a - merge_n) & (ea_onset <= b + merge_n))
+    if not cfg["enabled"]:
+        keep[:] = False
+    aa = {k: v[keep] for k, v in aa.items()}
+    auto_windows = np.zeros((0, 2), np.int64)
+    if len(aa["first_frame"]):
+        ea_onset = np.concatenate([ea_onset, aa["last_frame"].astype(np.int64)])
+        ea_score = np.concatenate([ea_score, aa["peak_uv"].astype(float)])
+        ea_approx = ea_approx + (aa["last_frame"] / fs).tolist()
+        ea_source = ea_source + ["auto"] * len(aa["last_frame"])
+        multi = aa["last_frame"] > aa["first_frame"]
+        before = int(round(cfg["ms_before"] * fs / 1e3))
+        auto_windows = np.stack([np.clip(aa["first_frame"][multi] - before, 0, n_samples),
+                                 np.clip(aa["last_frame"][multi], 0, n_samples)], 1).astype(np.int64).reshape(-1, 2)
+        o = np.argsort(ea_onset, kind="stable")
+        ea_onset, ea_score = ea_onset[o], ea_score[o]
+        ea_approx, ea_source = [ea_approx[i] for i in o], [ea_source[i] for i in o]
+    extra_all = merge_windows(np.concatenate([extra, auto_windows]))
     ea_windows = blank_windows(ea_onset, fs, cfg["ms_before"], cfg["extra_artifact_ms_after"], n_samples)
-    merged = merge_windows(np.concatenate([per_pulse[blanked].reshape(-1, 2), extra, ea_windows]))
+    merged = merge_windows(np.concatenate([per_pulse[blanked].reshape(-1, 2), extra_all, ea_windows]))
     return dict(
         version=STIM_EVENTS_VERSION,
         enabled=bool(cfg["enabled"]),
@@ -595,17 +713,29 @@ def build_stim_events(rising, falling, fs, n_samples, cfg, score=None, peak_uv=N
         ),
         bouts=summarize_bouts(rising, falling, delivered, bout, fs) if n else [],
         blank_windows=merged.tolist(),
-        # the manual windows on their own (also included in blank_windows)
-        extra_blank_windows=extra.tolist(),
-        # artefacts with no TTL, treated like pulses (extra_artifacts_s). Their fixed
-        # windows are in blank_windows; with adaptive_blank / subtract_tail the per-channel
-        # windows from FitStimTails are used instead.
+        # windows blanked on every channel besides the pulses (also included in
+        # blank_windows): manual extra_blank_s plus, for auto-detected events with
+        # several jumps, first jump to last
+        extra_blank_windows=extra_all.tolist(),
+        # artefacts with no TTL, treated like pulses (extra_artifacts_s and
+        # auto_artifacts). Their fixed windows are in blank_windows; with adaptive_blank /
+        # subtract_tail the per-channel windows from FitStimTails are used instead.
+        # artifact_score: jump score for manual entries, peak median jump (uV) for auto.
         extra_artifacts=dict(
             onset_frame=ea_onset.tolist(),
             artifact_score=[float(x) for x in ea_score],
             approx_s=[float(x) for x in ea_approx],
+            source=list(ea_source),
             blank_start_frame=ea_windows[:, 0].tolist(),
             blank_stop_frame=ea_windows[:, 1].tolist(),
+        ),
+        # untriggered jumps found by the scan (auto_artifacts), after dropping those
+        # covered by extra_artifacts_s
+        auto_artifacts=dict(
+            first_frame=aa["first_frame"].astype(np.int64).tolist(),
+            last_frame=aa["last_frame"].astype(np.int64).tolist(),
+            peak_uv=aa["peak_uv"].astype(float).tolist(),
+            n_jumps=aa["n_jumps"].astype(np.int64).tolist(),
         ),
     )
 
@@ -636,15 +766,20 @@ def stim_events_summary(events):
     fs = events["sampling_rate"]
     extra = events.get("extra_blank_windows") or []
     if extra:
-        lines.append("  %d manual blank windows (extra_blank_s): " % len(extra)
+        lines.append("  %d extra blank windows (extra_blank_s / multi-jump auto artefacts): " % len(extra)
                      + ", ".join("%.3f-%.3f s" % (a / fs, b / fs) for a, b in extra))
+    aa = events.get("auto_artifacts") or {}
+    if aa.get("first_frame"):
+        lines.append("  %d untriggered jumps found by the scan (auto_artifacts): " % len(aa["first_frame"])
+                     + ", ".join("%.3f s (%d jumps, %.0f uV)" % (a / fs, k, p) for a, k, p in
+                                 zip(aa["first_frame"], aa["n_jumps"], aa["peak_uv"])))
     und = [s / fs for s, d in zip(e["start_frame"], e["delivered"]) if not d]
     if und:
         lines.append("  without artefact at (s): " + ", ".join("%.1f" % t for t in und[:20])
                      + (" ..." if len(und) > 20 else ""))
     ea = (events.get("extra_artifacts") or {}).get("onset_frame") or []
     if ea:
-        lines.append("  %d artefacts without a TTL (extra_artifacts_s), jump at (s): " % len(ea)
+        lines.append("  %d artefacts without a TTL (extra_artifacts_s + auto), jump at (s): " % len(ea)
                      + ", ".join("%.4f" % (f / fs) for f in ea))
     for b in events["bouts"]:
         t = b["start_frame"] / fs

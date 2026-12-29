@@ -15,6 +15,8 @@ from songephys.preprocess.ephys.stim_artifact import (
     extra_blank_windows,
     find_extra_artifacts,
     find_jump_onset,
+    find_untriggered_jumps,
+    probe_jump_trace,
     parse_extra_artifacts_s,
     parse_extra_blank_s,
     stim_events_summary,
@@ -167,7 +169,7 @@ class TestExtraBlank(unittest.TestCase):
         self.assertEqual(ev["extra_blank_windows"], [[ms(990), ms(1250)]])
         self.assertEqual(len(ev["blank_windows"]), 4)        # 3 pulses + the manual window
         self.assertIn([ms(990), ms(1250)], ev["blank_windows"])
-        self.assertIn("manual blank", stim_events_summary(ev))
+        self.assertIn("extra blank windows", stim_events_summary(ev))
         # pulses are untouched by the extra window
         self.assertEqual(ev["events"]["blanked"], [True, True, True])
         sos = make_bandpass_sos(FS)
@@ -217,6 +219,80 @@ class TestExtraBlank(unittest.TestCase):
         ev = build_stim_events([], [], FS, int(3 * FS), cfg)
         self.assertEqual(ev["extra_blank_windows"], [])
         self.assertEqual(ev["blank_windows"], [])
+
+
+def recording_with_untriggered_jumps():
+    """synthetic_stim_recording (pulses at 0.5, 1.5, 2.5 s) plus, with no TTL, a single
+    decaying step at ~1.0 s, a bouncing switch (3 steps over 35 ms) at ~2.0 s, another
+    step 165 ms after the switch (a separate event), and a large spike on one channel at 2.8 s"""
+    x, frames = synthetic_stim_recording(dur_s=3.2)
+    t = np.arange(ms(300)) / FS
+    single = ms(1000) + 7
+    x[single:single + len(t)] -= 25000 * np.exp(-t / 0.02)[:, None]
+    bounce = [ms(2000) + 3, ms(2015) + 11, ms(2035) + 5]
+    for k, j in enumerate(bounce):
+        x[j:j + len(t)] += (-1) ** k * 20000 * np.exp(-t / 0.01)[:, None]
+    later = ms(2200) + 9
+    x[later:later + len(t)] -= 20000 * np.exp(-t / 0.01)[:, None]
+    x[ms(2800):ms(2800) + 15, 3] -= 3000                      # ~600 uV spike on one channel
+    return np.clip(x, -32764, 32764), frames, single, bounce, later
+
+
+class TestAutoArtifacts(unittest.TestCase):
+    def test_probe_jump_trace(self):
+        x = np.zeros((5, 4), np.int16)
+        x[2:, :3] = 100                                        # 3 of 4 channels step at sample 2
+        np.testing.assert_array_equal(probe_jump_trace(x), [0, 100, 0, 0])
+
+    def test_scan_finds_untriggered_jumps_only(self):
+        x, frames, single, bounce, later = recording_with_untriggered_jumps()
+        cfg = get_stim_artifact_config({"stim_artifact": {"enabled": True, "auto_artifact_chunk_s": 0.37}})
+        self.assertTrue(cfg["auto_artifacts"])                # on by default
+        found = find_untriggered_jumps(lambda a, b: x[a:b], FS, len(x), cfg, gain_uv=0.195, ttl_frames=frames)
+        np.testing.assert_array_equal(found["first_frame"], [single, bounce[0], later])
+        np.testing.assert_array_equal(found["last_frame"], [single, bounce[-1], later])
+        # a wider merge gap would join the later step to the switch and blank the clean data between
+        wide = find_untriggered_jumps(lambda a, b: x[a:b], FS, len(x), dict(cfg, auto_artifact_merge_ms=200),
+                                      gain_uv=0.195, ttl_frames=frames)
+        np.testing.assert_array_equal(wide["last_frame"], [single, later])
+        self.assertTrue((found["peak_uv"] > 1000).all())
+        # without excluding the TTLs the pulses are found too
+        allj = find_untriggered_jumps(lambda a, b: x[a:b], FS, len(x), cfg, gain_uv=0.195)
+        self.assertEqual(len(allj["first_frame"]), 6)
+        # a higher threshold than the jumps finds nothing
+        none = find_untriggered_jumps(lambda a, b: x[a:b], FS, len(x), dict(cfg, auto_artifact_jump_uv=1e5),
+                                      gain_uv=0.195, ttl_frames=frames)
+        self.assertEqual(len(none["first_frame"]), 0)
+
+    def test_in_stim_events(self):
+        x, frames, single, bounce, later = recording_with_untriggered_jumps()
+        read = lambda a, b: x[a:b]
+        cfg = get_stim_artifact_config({"stim_artifact": {"enabled": True}})
+        auto = find_untriggered_jumps(read, FS, len(x), cfg, gain_uv=0.195, ttl_frames=frames)
+        score, peak = score_artifacts(read, frames, FS, len(x))
+        ev = build_stim_events(frames, np.array(frames) + 6, FS, len(x), cfg, score, peak, 0, auto_artifacts=auto)
+        ea = ev["extra_artifacts"]
+        self.assertEqual(ea["onset_frame"], [single, bounce[-1], later])  # the tail after the last jump is fitted
+        self.assertEqual(ea["source"], ["auto", "auto", "auto"])
+        self.assertEqual(ev["extra_blank_windows"], [[bounce[0] - ms(0.5), bounce[-1]]])
+        for w in ([single - ms(0.5), single + ms(1.0)], [bounce[0] - ms(0.5), bounce[-1] + ms(1.0)]):
+            self.assertIn(w, ev["blank_windows"])
+        self.assertEqual(ev["auto_artifacts"]["n_jumps"][0], 1)
+        self.assertIn("auto_artifacts", stim_events_summary(ev))
+        self.assertEqual(len(ev["events"]["start_frame"]), 3)
+        # an extra_artifacts_s entry at the same event wins; the other auto event stays
+        cfg2 = get_stim_artifact_config({"stim_artifact": {"enabled": True, "extra_artifacts_s": [1.0]}})
+        manual = find_extra_artifacts(read, cfg2, FS, len(x))
+        ev2 = build_stim_events(frames, np.array(frames) + 6, FS, len(x), cfg2, score, peak, 0,
+                                extra_artifacts=manual, auto_artifacts=auto)
+        self.assertEqual(ev2["extra_artifacts"]["onset_frame"], [single, bounce[-1], later])
+        self.assertEqual(ev2["extra_artifacts"]["source"], ["manual", "auto", "auto"])
+        self.assertEqual(ev2["auto_artifacts"]["first_frame"], [bounce[0], later])
+        # stim_artifact disabled: auto events ignored
+        off = get_stim_artifact_config({"stim_artifact": {"enabled": False}})
+        ev3 = build_stim_events([], [], FS, len(x), off, auto_artifacts=auto)
+        self.assertEqual(ev3["blank_windows"], [])
+        self.assertEqual(ev3["auto_artifacts"]["first_frame"], [])
 
 
 class TestBouts(unittest.TestCase):

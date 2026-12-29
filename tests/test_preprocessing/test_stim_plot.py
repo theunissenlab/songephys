@@ -75,5 +75,18 @@ class TestFigures(unittest.TestCase):
             self.assertEqual(plot_stim_artifact_figures(None, None, [0, 1], FS, 1000, ev, d), [])
 
 
+class TestDepthGaps(unittest.TestCase):
+    def test_missing_sites_become_nan_rows(self):
+        from songephys.preprocess.ephys.stim_plot import fill_depth_gaps
+        full, depth = fill_depth_gaps(np.array([[1.0], [2.0], [3.0]]), [0, 20, 80])
+        np.testing.assert_array_equal(depth, [0, 20, 40, 60, 80])
+        np.testing.assert_array_equal(full[:, 0], [1, 2, np.nan, np.nan, 3])
+
+    def test_shared_depths_are_left_alone(self):
+        from songephys.preprocess.ephys.stim_plot import fill_depth_gaps
+        img = np.zeros((3, 1))
+        self.assertIs(fill_depth_gaps(img, [0, 0, 20])[0], img)
+
+
 if __name__ == "__main__":
     unittest.main()

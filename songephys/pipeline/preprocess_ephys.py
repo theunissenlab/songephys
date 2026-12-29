@@ -460,18 +460,28 @@ class KiloSort4Sorting(RemoteTask):
         bin_info = json.load(open(self.input()['full_bin_array']['info'].path,'r'))
 
         # site_config probe <- project EPHYS PROBE (see preprocess/ephys/probes.py)
-        from ..preprocess.ephys.probes import load_site_probe
+        from ..preprocess.ephys.probes import load_site_probe, site_channels
         prb, _, _ = load_site_probe(site_config, project_config, default='H10')
 
-        good_chans = [True for _ in prb['chanMap']]
-        if 'bad_channels' in site_config and site_config['bad_channels'] != []:
-            good_chans = [x not in site_config['bad_channels'] for x in prb['chanMap']]
-            # now we have to remap the chanMap
-            _, new_map = np.unique(prb['chanMap'][good_chans], return_inverse=True)
-            prb['chanMap'][good_chans] = new_map
-            
-        print(sum(good_chans),bin_info['num_channels'])
-        assert(sum(good_chans) == bin_info['num_channels'])
+        # keep only the probe sites that are in the binary (site_config recorded_channels,
+        # minus bad_channels); chanMap becomes each site's column in the binary
+        prb, intan_chans = site_channels(prb, site_config)
+        good_chans = np.ones(prb['n_chan'], bool)
+
+        print(prb['n_chan'], bin_info['num_channels'])
+        if prb['n_chan'] != bin_info['num_channels']:
+            raise ValueError("The probe has %d sites for this site but the binary has %d channels. "
+                             "If only some channels were recorded, list them in site_config "
+                             "recorded_channels." % (prb['n_chan'], bin_info['num_channels']))
+
+        # channels that stay in the binary but are left out of the sort (Intan numbers), e.g.
+        # isolated sites: far from any neighbour they whiten badly and flood spike detection
+        sort_exclude = site_config.get('sort_exclude_channels') or []
+        if sort_exclude:
+            good_chans = ~np.isin(intan_chans, list(sort_exclude))
+            prb['n_chan'] = int(good_chans.sum())
+            print("Leaving %d channel(s) out of the sort (sort_exclude_channels): %s"
+                  % ((~good_chans).sum(), sorted(int(c) for c in intan_chans[~good_chans])))
 
         # songephys defaults <- project KILOSORT <- site_config kilosort
         # (see songephys/preprocess/ephys/kilosort_settings.py)
@@ -493,13 +503,14 @@ class KiloSort4Sorting(RemoteTask):
             for sh in np.unique(prb['kcoords']):
                 prb_sh = dict()
                 prb_kc = prb['kcoords']
-                inds = prb_kc == sh
-                prb_sh['n_chan'] = sum(inds)
+                inds = np.logical_and(good_chans, prb_kc == sh)
+                if not inds.any():
+                    continue
+                prb_sh['n_chan'] = int(inds.sum())
                 settings = build_kilosort_settings(
                     kilosort.DEFAULT_SETTINGS, bin_info['num_channels'], prb_sh['n_chan'],
                     site_config=site_config, project_config=project_config)
 
-                inds = np.logical_and(good_chans,inds)
                 for key in ['kcoords','xc','yc','chanMap']:
                     prb_sh[key] = prb[key][inds]
                 ks_output_dir_sh =  '%s/shank_%d'%(ks_output_dir,sh)

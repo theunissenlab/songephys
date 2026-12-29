@@ -343,6 +343,16 @@ def create_site(site_dir, auto, ml, depth, bad_channels):
                     }
                 }
             )
+        if electrode_config['AmplifierOff']:
+            # only part of the headstage was recorded: the probe map is cut down to these channels
+            # (see preprocess/ephys/probes.py site_channels)
+            ports = {c.split('-')[0] for c in electrode_config['AmplifierNative'] + electrode_config['AmplifierOff']}
+            if ports != {'A'}:
+                raise ValueError("Channels are switched off on a recording with ports %s; recorded_channels "
+                                 "only supports port A" % sorted(ports))
+            config_data['recorded_channels'] = [int(c.split('-')[1]) for c in electrode_config['AmplifierNative']]
+            click.echo("%d amplifier channels were switched off in Intan (not recorded): %s" % (
+                len(electrode_config['AmplifierOff']), ", ".join(electrode_config['AmplifierOff'])))
         config_data['digital_channel_names'] = electrode_config['Digital']
         config_data['digital_channel_bits'] = electrode_config['DigitalBits']
         config_data['analog_channel_names'] = electrode_config['Analog']
@@ -781,16 +791,22 @@ def parse_settings_file(settings_path):
     digital_bits = []
     # Intan native names (e.g. ANALOG-IN-2, DIGITAL-IN-09), parallel to "Analog"/"Digital"
     native_names = {"Analog": [], "Digital": []}
+    # amplifier channels: native names of the recorded ones, and of the ones switched off in Intan
+    amp_native, amp_off = [], []
     for child in tree.getroot():
         if child.tag == "SignalGroup":
             if child.attrib['Prefix'] in ['A','B','C','D']:
                 for chan in child:
+                    native = chan.attrib.get('NativeChannelName', chan.attrib['CustomChannelName'])
                     if chan.attrib['Enabled'] == 'True':
                         name = chan.attrib['CustomChannelName']
                         if 'AUX' in name:
                             enabled_channels['AUX'].append(name)
                         else:
                             enabled_channels['Amplifier'].append(name)
+                            amp_native.append(native)
+                    elif native.split('-')[-1].isdigit():      # not AUX / VDD
+                        amp_off.append(native)
                 continue
             elif child.attrib['Prefix'] == 'ANALOG-IN':
                 for chan in child:
@@ -812,6 +828,8 @@ def parse_settings_file(settings_path):
         print("Number of %s channels:\t %d"%(chan_type,len(enabled_channels[chan_type])))
     print(enabled_channels)
     enabled_channels['DigitalBits'] = digital_bits
+    enabled_channels['AmplifierNative'] = amp_native
+    enabled_channels['AmplifierOff'] = amp_off
     enabled_channels['AnalogNative'] = native_names['Analog']
     enabled_channels['DigitalNative'] = native_names['Digital']
     return enabled_channels
@@ -909,6 +927,311 @@ def npx_add_units(config, sessions, clear_old_units):
     luigi.build([AddNPXSortedUnits(config=config, session=s) for s in sessions], local_scheduler=True)
 
 
+@click.command("auto-curate", help="Suggest good/mua/noise labels, merges and splits for an uncurated Kilosort 4 "
+                                   "sort and write them as phy columns (cluster_claude_label/action/note.tsv)")
+@click.argument("site_dir", type=click.Path(exists=True))
+@click.option("-d", "--dir", "_dir", type=str, default="ks4_final", help="Kilosort folder in the site (or a full path)")
+@click.option("--overwrite", is_flag=True, help="replace existing cluster_claude_*.tsv (old ones are moved into claude_qc/old_<time>/)")
+@click.option("--dry-run", is_flag=True, help="write claude_qc/ (metrics, report) but not the phy columns")
+@click.option("--reuse-metrics", is_flag=True, help="reuse claude_qc/metrics.csv and waveforms.npz instead of reading the binary again")
+@click.option("--no-sheets", is_flag=True, help="skip the contact-sheet PNGs")
+@click.option("--templates", is_flag=True, help="sort already curated in phy: label Kilosort's original clusters into "
+                                                "claude_qc_templates/ (report only, no phy columns)")
+@click.option("-o", "--out-dir", type=click.Path(), default=None, help="put the metrics, sheets and report here instead of "
+                                                                      "claude_qc/ in the Kilosort folder")
+def auto_curate_cmd(site_dir, _dir, overwrite, dry_run, reuse_metrics, no_sheets, templates, out_dir):
+    from songephys.postprocess.auto_curate import auto_curate
+    ks_dir = os.path.normpath(_dir if os.path.isabs(_dir) else os.path.join(site_dir, _dir))
+    if not os.path.isdir(ks_dir):
+        raise click.ClickException(f"No Kilosort folder at {ks_dir} (set it with -d)")
+    try:
+        auto_curate(ks_dir, write_phy=not (dry_run or templates), overwrite=overwrite, reuse_metrics=reuse_metrics,
+                    sheets=not no_sheets, ids='templates' if templates else 'clusters', out_dir=out_dir)
+    except (FileExistsError, FileNotFoundError, ValueError) as e:
+        raise click.ClickException(str(e))
+
+
+#################################
+### Dataset tracker (datasets) ###
+#################################
+
+_STATUS_COLORS = {'ok': 'green', 'n/a': 'bright_black', 'no': 'red', 'part': 'yellow',
+                  '?': 'magenta', 'nas': 'cyan', 'MISSING': 'bright_red'}
+_STAGE_HEADERS = {'nwb_backup': 'nwb_bk'}
+
+
+@click.group("datasets", help="Track every recording through raw -> NAS backup -> sorting -> NWB")
+@click.option("--tracker", type=click.Path(), envvar="SONGEPHYS_TRACKER", show_envvar=True,
+              default=None, help="tracker.yaml (default ~/.songephys/tracker.yaml)")
+@click.pass_context
+def datasets(ctx, tracker):
+    from songephys import tracker as trk
+    ctx.obj = os.path.abspath(tracker) if tracker else str(trk.DEFAULT_TRACKER)
+
+
+def _need_tracker(path):
+    if not os.path.exists(path):
+        raise click.ClickException(f"No tracker at {path}. Create one with `song datasets init`, "
+                                   "or point --tracker / SONGEPHYS_TRACKER at yours.")
+
+
+def _print_table(rows, last_scan=None):
+    from songephys import tracker as trk
+    if not rows:
+        click.echo("No recordings match.")
+        return
+    cols = ['id', 'date', 'kind', 'size'] + trk.STAGES + ['next']
+    head = {c: _STAGE_HEADERS.get(c, c) for c in cols}
+    cells = []
+    for r in rows:
+        c = dict(r, size=trk.fmt_size(float(r['size_gb']) * 1024 ** 3))
+        cells.append(c)
+    width = {c: max(len(head[c]), *(len(str(x[c])) for x in cells)) for c in cols}
+    width['id'] = min(width['id'], 48)
+
+    def fmt(c, v):
+        v = str(v)
+        if c == 'id' and len(v) > width['id']:
+            v = v[:width['id'] - 1] + '~'
+        s = v.ljust(width[c])
+        if c in trk.STAGES:
+            return click.style(s, fg=_STATUS_COLORS.get(v))
+        if c == 'next':
+            return click.style(s, bold=v != 'done', fg='green' if v == 'done' else None)
+        return s
+
+    header = '  '.join(head[c].ljust(width[c]) for c in cols)
+    group = None
+    for r in cells:
+        if r['group'] != group:
+            group = r['group']
+            click.echo()
+            click.secho(group, bold=True, underline=True)
+            click.echo(click.style(header, dim=True))
+        click.echo('  '.join(fmt(c, r[c]) for c in cols))
+    click.echo()
+    counts = {}
+    for r in cells:
+        counts[r['next']] = counts.get(r['next'], 0) + 1
+    order = trk.STAGES + ['done']
+    summary = ', '.join(f"{counts[k]} need {k}" if k != 'done' else f"{counts[k]} done"
+                        for k in order if k in counts)
+    total = trk.fmt_size(sum(float(r['size_gb']) for r in cells) * 1024 ** 3)
+    click.echo(f"{len(cells)} recordings ({total}): {summary}")
+    if last_scan:
+        click.secho(f"last scan {last_scan}  (`song datasets scan` to refresh)", dim=True)
+
+
+def _filter_rows(rows, group, kind, need, ids=()):
+    out = []
+    for r in rows:
+        if group and group.lower() not in r['group'].lower() and group.lower() not in r['id'].lower():
+            continue
+        if kind and r['kind'] != kind:
+            continue
+        if need and r[need] in ('ok', 'n/a'):
+            continue
+        if ids and not any(_id_match(r, i) for i in ids):
+            continue
+        out.append(r)
+    return out
+
+
+def _id_match(row, pattern):
+    import fnmatch
+    return row['id'] == pattern or fnmatch.fnmatchcase(row['id'], pattern)
+
+
+_FILTERS = [
+    click.option("-g", "--group", default=None, help="only groups/ids containing this text, e.g. Turq48m"),
+    click.option("-k", "--kind", type=click.Choice(['intan', 'spikeglx', 'feedbackplease']), default=None),
+    click.option("-n", "--need", type=click.Choice(['raw', 'backup', 'site', 'sorted', 'curated', 'nwb',
+                                                    'units', 'nwb_backup']), default=None,
+                 help="only recordings where this stage is not done"),
+]
+
+
+def _with_filters(f):
+    for opt in reversed(_FILTERS):
+        f = opt(f)
+    return f
+
+
+@click.command("init", help="Write a tracker.yaml to fill in (roots, NAS mirror)")
+@click.option("--raw", "raw_roots", multiple=True, required=True, help="raw data root, e.g. E:\\Ephys (repeatable)")
+@click.option("--analysis", "analysis_roots", multiple=True, required=True, help="analysis root holding sites")
+@click.option("--nas", default=None, help="NAS folder mirroring the local drive, e.g. \\\\UGREEN\\lab")
+@click.pass_obj
+def datasets_init(tracker, raw_roots, analysis_roots, nas):
+    from songephys import tracker as trk
+    try:
+        p = trk.write_template(tracker, raw_roots, analysis_roots, nas)
+    except FileExistsError as e:
+        raise click.ClickException(str(e))
+    click.echo(f"Wrote {p}. Check nas_mirror, then run `song datasets scan`.")
+    if p != trk.DEFAULT_TRACKER:
+        click.echo(f"Set SONGEPHYS_TRACKER={p} so the other commands find it.")
+
+
+@click.command("scan", help="Rescan disks and the NAS, save the status, and print it")
+@click.option("--no-units", is_flag=True, help="don't open NWB files to check for a units table")
+@_with_filters
+@click.pass_obj
+def datasets_scan(tracker, no_units, group, kind, need):
+    from songephys import tracker as trk
+    _need_tracker(tracker)
+    recs, sites, state = trk.scan(tracker, check_units=not no_units,
+                                  progress=lambda m: click.secho(m, dim=True, err=True))
+    bad = [s for s in sites if s.error]
+    for s in bad:
+        click.secho(f"warning: could not read {s.path}\\site_config.yaml: {s.error}", fg='yellow', err=True)
+    unlinked = [s for s in sites if not s.error and not any(s in r.sites for r in recs)]
+    if unlinked:
+        click.secho(f"{len(unlinked)} site(s) not linked to any recording: "
+                    + ', '.join(s.name for s in unlinked), fg='yellow', err=True)
+    _print_table(_filter_rows(trk.rows(recs, state), group, kind, need))
+    click.secho(f"saved {trk.csv_path(tracker)}", dim=True)
+
+
+@click.command("status", help="Print the status from the last scan (fast; no disk access)")
+@_with_filters
+@click.pass_obj
+def datasets_status(tracker, group, kind, need):
+    from songephys import tracker as trk
+    _need_tracker(tracker)
+    rows = trk.load_csv(tracker)
+    if rows is None:
+        raise click.ClickException("No scan yet: run `song datasets scan`.")
+    _print_table(_filter_rows(rows, group, kind, need), trk.load_state(tracker).get('last_scan'))
+
+
+@click.command("show", help="Everything known about one recording (id or glob)")
+@click.argument("ids", nargs=-1, required=True)
+@click.pass_obj
+def datasets_show(tracker, ids):
+    from songephys import tracker as trk
+    _need_tracker(tracker)
+    rows = trk.load_csv(tracker) or []
+    state = trk.load_state(tracker)
+    hits = _filter_rows(rows, None, None, None, ids)
+    if not hits:
+        raise click.ClickException(f"No recording matches {' '.join(ids)}")
+    for r in hits:
+        s = state['recordings'].get(r['id'], {})
+        click.echo()
+        click.secho(f"{r['id']}  ({r['kind']}, {r['date'] or 'no date'})", bold=True)
+        click.echo(f"  local   {r['path']}")
+        click.echo(f"  NAS     {r['nas_path'] or '-'}")
+        click.echo(f"  size    {r['size_gb']} GB in {r['n_files']} files")
+        click.echo(f"  sites   {r['sites'] or '-'}")
+        click.echo(f"  sorts   {r.get('sorts') or '-'}")
+        click.echo(f"  NWBs    {r.get('nwb_files') or '-'}")
+        for st in trk.STAGES:
+            when = s.get('done', {}).get(st)
+            extra = r['backup_detail'] if st == 'backup' else ''
+            click.echo(f"  {st:<10} " + click.style(f"{r[st]:<5}", fg=_STATUS_COLORS.get(r[st]))
+                       + (f" since {when}" if when else '') + (f"  {extra}" if extra else ''))
+        v = s.get('verified')
+        if v:
+            click.echo(f"  verified {v['date']}: {'OK' if v['ok'] else 'FAILED'} ({v['n_files']} files, blake2b)")
+            for b in v.get('bad', []):
+                click.secho(f"           {b}", fg='red')
+        click.echo(f"  next    {r['next']}")
+        click.echo(f"  first seen {s.get('first_seen', '?')}, last seen locally {s.get('last_seen_local', '-')}")
+        if r['notes']:
+            click.echo(f"  notes   {r['notes']}")
+
+
+@click.command("backup", help="Copy recordings to the NAS mirror (robocopy/rsync; never deletes on the NAS)")
+@click.argument("ids", nargs=-1)
+@click.option("--all-pending", is_flag=True, help="every recording whose backup is not 'ok'")
+@click.option("-g", "--group", default=None, help="limit to groups/ids containing this text")
+@click.option("--dry-run", is_flag=True, help="print the copy commands only")
+@click.option("-y", "--yes", is_flag=True, help="don't ask for confirmation")
+@click.pass_obj
+def datasets_backup(tracker, ids, all_pending, group, dry_run, yes):
+    from songephys import tracker as trk
+    _need_tracker(tracker)
+    if not ids and not all_pending:
+        raise click.UsageError("Give recording ids, or --all-pending")
+    rows = trk.load_csv(tracker)
+    if rows is None:
+        raise click.ClickException("No scan yet: run `song datasets scan`.")
+    todo = _filter_rows(rows, group, None, 'backup' if all_pending else None, ids)
+    todo = [r for r in todo if r['raw'] == 'ok']
+    todo = [r for r in todo if r['backup'] != 'ok' or ids]
+    if not todo:
+        click.echo("Nothing to back up.")
+        return
+    no_nas = [r for r in todo if not r['nas_path']]
+    if no_nas:
+        raise click.ClickException("Not under any nas_mirror folder: " + ', '.join(r['id'] for r in no_nas))
+    total = sum(float(r['size_gb']) for r in todo)
+    for r in todo:
+        click.echo(f"  {r['id']}  ({r['size_gb']} GB, backup={r['backup']})\n    {r['path']}\n -> {r['nas_path']}")
+        if dry_run:
+            click.echo("    " + ' '.join(f'"{a}"' if ' ' in a else a for a in trk.backup_command(r['path'], r['nas_path'])))
+    if dry_run:
+        return
+    if not yes:
+        click.confirm(f"Copy {len(todo)} recording(s), {total:.1f} GB, to the NAS?", abort=True)
+    failed = []
+    for r in todo:
+        click.secho(f"\n== {r['id']}", bold=True)
+        try:
+            trk.run_backup(r['path'], r['nas_path'])
+        except Exception as e:
+            click.secho(str(e), fg='red')
+            failed.append(r['id'])
+    click.echo("\nRescanning...")
+    recs, _, state = trk.scan(tracker)
+    done = {r['id']: r for r in _filter_rows(trk.rows(recs, state), None, None, None, [t['id'] for t in todo])}
+    for t in todo:
+        r = done.get(t['id'])
+        click.echo(f"  {t['id']}: backup " + (click.style(r['backup'], fg=_STATUS_COLORS.get(r['backup']))
+                                               + f"  {r['backup_detail']}" if r else '?'))
+    if failed:
+        raise click.ClickException("Copy failed for: " + ', '.join(failed))
+
+
+@click.command("verify", help="Hash every file of recordings and their NAS copies (slow; reads everything)")
+@click.argument("ids", nargs=-1, required=True)
+@click.pass_obj
+def datasets_verify(tracker, ids):
+    import time
+    from songephys import tracker as trk
+    _need_tracker(tracker)
+    rows = _filter_rows(trk.load_csv(tracker) or [], None, None, None, ids)
+    if not rows:
+        raise click.ClickException(f"No recording matches {' '.join(ids)}")
+    failed = []
+    for r in rows:
+        if r['raw'] != 'ok' or not r['nas_path']:
+            click.echo(f"{r['id']}: skipped (raw={r['raw']}, NAS path={r['nas_path'] or '-'})")
+            continue
+        click.secho(f"{r['id']}  ({r['size_gb']} GB)", bold=True)
+        last = [0.0]
+
+        def progress(rel, done, total):
+            if time.time() - last[0] > 5:
+                last[0] = time.time()
+                click.echo(f"  {100.0 * done / max(total, 1):5.1f}%  {rel}", err=True)
+        res = trk.verify(r['path'], r['nas_path'], progress)
+        trk.record_verification(tracker, r['id'], res)
+        if res['ok']:
+            click.secho(f"  OK: {res['n_files']} files identical", fg='green')
+        else:
+            failed.append(r['id'])
+            for rel, why in res['bad'][:20]:
+                click.secho(f"  {why}: {rel}", fg='red')
+    if failed:
+        raise click.ClickException("Verification failed for: " + ', '.join(failed))
+
+
+for _c in (datasets_init, datasets_scan, datasets_status, datasets_show, datasets_backup, datasets_verify):
+    datasets.add_command(_c)
+
+cli.add_command(datasets)
 cli.add_command(info)
 cli.add_command(rhd_header)
 cli.add_command(wav_info)
@@ -933,6 +1256,7 @@ cli.add_command(update_filelist)
 cli.add_command(npx_sort)
 cli.add_command(npx_gen_nwb)
 cli.add_command(npx_add_units)
+cli.add_command(auto_curate_cmd)
 # cli.add_command(rhd)
 
 if __name__ == "__main__":

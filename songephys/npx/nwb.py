@@ -22,22 +22,24 @@ from pynwb.epoch import TimeIntervals
 from pynwb.file import Subject
 
 from ..analysis.unit_intervals import compute_unit_valid_intervals, recording_duration
-from ..pipeline.targets import NWBAcquisitionTarget, NWBIntervalsTarget, NWBProcessingTarget, NWBUnitsTarget
+from ..pipeline.targets import (NWBAcquisitionTarget, NWBIntervalsTarget, NWBProcessingTarget, NWBStimulusTarget,
+                                NWBUnitsTarget)
 from ..utils import pulse_edges
 from .config import BirdConfig
-from .sort import AlignSpikesToNI, RunCatGT
+from .sort import AlignSpikesToNI, RunCatGT, meta_to_ks_probe
 from .spikeglx import (decode_bits, load_raw_file_table, memmap_bin, ni_digital_word_index,
                        ni_volts_per_bit, read_edges, read_meta, sample_rate, imec_device_info)
 from .sync import build_ni_clock
 
 
-def make_table(cls, name, description, columns):
+def make_table(cls, name, description, columns, compress=()):
     """Build a DynamicTable/TimeIntervals from {col: (data, description[, table])}.
 
     A list of np.ndarrays becomes a ragged (indexed) column. Giving a third
     element (a DynamicTable) makes the column a link (DynamicTableRegion) into
     that table's rows; with ragged data each row links to 0..n rows, which is
-    how optional links are stored (empty = no link)."""
+    how optional links are stored (empty = no link). Columns named in compress are
+    stored with lossless gzip compression."""
     cols, n = [], 0
     for c, spec in columns.items():
         data, desc = spec[0], spec[1]
@@ -47,7 +49,8 @@ def make_table(cls, name, description, columns):
         if table is not None:
             vd = DynamicTableRegion(name=c, description=desc, data=flat.astype(np.int64), table=table)
         else:
-            vd = VectorData(name=c, description=desc, data=flat)
+            vd = VectorData(name=c, description=desc, data=H5DataIO(flat, compression='gzip', shuffle=True, chunks=True)
+                            if c in compress else flat)
         if ragged:
             idx = np.cumsum([len(x) for x in data]).astype(np.int64)
             cols += [vd, VectorIndex(name=c + '_index', data=idx, target=vd)]
@@ -211,9 +214,17 @@ class CreateNPXSessionNWB(NPXSessionTask):
             description=f"Neuropixels {info.get('imDatPrb_pn', '')} " + json.dumps(info),
             serial_number=info.get('imDatPrb_sn'))
         ks_dir = cfg.ks_dir(self.session)
-        pos = np.load(ks_dir / 'channel_positions.npy')
-        shanks = np.load(ks_dir / 'channel_shanks.npy').astype(int)
-        chan_map = np.load(ks_dir / 'channel_map.npy').ravel()
+        if (ks_dir / 'channel_positions.npy').exists():
+            pos = np.load(ks_dir / 'channel_positions.npy')
+            shanks = np.load(ks_dir / 'channel_shanks.npy').astype(int)
+            chan_map = np.load(ks_dir / 'channel_map.npy').ravel()
+        else:
+            # not sorted yet (npx-gen-nwb --no-units before Kilosort): the same geometry Kilosort is
+            # given, straight from the SpikeGLX meta
+            prb = meta_to_ks_probe(ap_meta)
+            pos = np.c_[prb['xc'], prb['yc']]
+            shanks = prb['kcoords'].astype(int)
+            chan_map = prb['chanMap'].ravel()
 
         # songephys convention: +x posterior, +y inferior, +z right (mm)
         post = int(p['posterior_shank'])
@@ -354,6 +365,50 @@ class AddSyllablesNWB(NPXSessionTask):
             nwbfile.add_time_intervals(make_table(
                 TimeIntervals, 'syllables',
                 f"Online syllable detections from NI lines {nic['syllable_code_lines']}", cols))
+            io.write(nwbfile)
+
+
+class AddPlaybackTrialsNWB(NPXSessionTask):
+    """intervals/playback_trials: sounds played by ephys_playback (songephys.npx.playback)."""
+
+    def requires(self):
+        return self.base_requires()
+
+    def output(self):
+        return NWBIntervalsTarget(self.nwb_path, 'playback_trials')
+
+    def run(self):
+        from .playback import COLUMNS, session_playback_trials
+        trials, _ = session_playback_trials(self.cfg, self.session)
+        cols = {c: (trials[c].to_numpy() if trials[c].dtype.kind in 'if' else trials[c].tolist(), desc)
+                for c, desc in COLUMNS.items()}
+        with NWBHDF5IO(self.nwb_path, 'r+') as io:
+            nwbfile = io.read()
+            nwbfile.add_time_intervals(make_table(
+                TimeIntervals, 'playback_trials',
+                f"Sounds played by ephys_playback, decoded from NI line {self.cfg['playback']['line']}; "
+                'only trials that match the playback log', cols))
+            io.write(nwbfile)
+
+
+class AddPlaybackStimuliNWB(NPXSessionTask):
+    """stimulus/presentation/playback_stimuli: the waveform of every sound in intervals/playback_trials."""
+
+    def requires(self):
+        return AddPlaybackTrialsNWB(config=self.config, session=self.session)
+
+    def output(self):
+        return NWBStimulusTarget(self.nwb_path, 'playback_stimuli')
+
+    def run(self):
+        from .playback import session_playback_stimuli
+        with NWBHDF5IO(self.nwb_path, 'r+') as io:
+            nwbfile = io.read()
+            cols = session_playback_stimuli(self.cfg, self.session, nwbfile.intervals['playback_trials'].to_dataframe())
+            nwbfile.add_stimulus(make_table(
+                DynamicTable, 'playback_stimuli',
+                'Sounds played by ephys_playback, one row per file, as stored in the file (before any gain of the '
+                'playback chain). Join to intervals/playback_trials on stimuli_name', cols, compress=('waveform',)))
             io.write(nwbfile)
 
 
@@ -504,7 +559,7 @@ class AddNPXUnitValidIntervals(NPXSessionTask):
     def run(self):
         with NWBHDF5IO(self.nwb_path, 'r+') as io:
             nwb = io.read()
-            tot = recording_duration(nwb)
+            tot = recording_duration_from_meta(self.run_dir)  # NI tcat length; analog names vary by rig
             starts, stops, uids = [], [], []
             for uid in range(len(nwb.units)):
                 for a, b in compute_unit_valid_intervals(nwb.units['spike_times'][uid], tot):
@@ -522,7 +577,15 @@ class GenerateNPXNWB(luigi.WrapperTask):
 
     def requires(self):
         kw = dict(config=self.config, session=self.session)
-        return [CreateNPXSessionNWB(**kw), AddNIAcquisitionNWB(**kw), AddSyllablesNWB(**kw)]
+        reqs = [CreateNPXSessionNWB(**kw), AddNIAcquisitionNWB(**kw)]
+        if BirdConfig(self.config)['ni']['syllable_code_lines']:
+            reqs.append(AddSyllablesNWB(**kw))  # rigs without an online syllable detector have none
+        cfg = BirdConfig(self.config)
+        if cfg['playback'] and cfg.session(self.session).get('playback_logs'):
+            reqs.append(AddPlaybackTrialsNWB(**kw))
+            if cfg['playback'].get('save_waveforms'):
+                reqs.append(AddPlaybackStimuliNWB(**kw))
+        return reqs
 
 
 class AddNPXSortedUnits(luigi.WrapperTask):

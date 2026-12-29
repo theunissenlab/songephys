@@ -75,6 +75,21 @@ class NIClock(object):
                 out[m] = flat[m] + np.interp(flat[m], pi, off)
         return out.reshape(t.shape)
 
+    def ni_to_imec(self, t_ni):
+        """NI tcat seconds -> imec tcat seconds (inverse of imec_to_ni)."""
+        t = np.asarray(t_ni, dtype=float)
+        flat = t.ravel()
+        out = np.full(flat.shape, np.nan)
+        piece = np.clip(np.searchsorted(self.ni_start, flat, side='right') - 1, 0, self.n_pieces - 1)
+        for k in np.unique(piece):
+            m = piece == k
+            pi, off = self.pairs[k]
+            if len(pi) == 0:
+                out[m] = flat[m] - self.ni_start[k] + self.imec_start[k]
+            else:
+                out[m] = flat[m] - np.interp(flat[m], pi + off, off)
+        return out.reshape(t.shape)
+
     # ------------------------------------------------------------------
     def _abs_to_tcat(self, s, stream):
         if self.raw_files is None:

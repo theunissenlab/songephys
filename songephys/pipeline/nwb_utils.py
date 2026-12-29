@@ -192,7 +192,7 @@ class CreateSiteNWB(LocalTask):
         # first load the probe file
         # handle the probe file
         # site_config probe <- project EPHYS PROBE (see preprocess/ephys/probes.py)
-        from ..preprocess.ephys.probes import load_site_probe
+        from ..preprocess.ephys.probes import load_site_probe, site_channels
         prb, _, probe_path = load_site_probe(site_config, project_config, default='H15')
         probe_name = os.path.basename(probe_path)
 
@@ -211,17 +211,17 @@ class CreateSiteNWB(LocalTask):
             )
 
         # remove bad channels from probe
-        good_chans = [True for _ in prb['chanMap']]
-        if 'bad_channels' in site_config and site_config['bad_channels'] != []:
-            good_chans = [x not in site_config['bad_channels'] for x in prb['chanMap']]
-            # now we have to remap the chanMap
-            _, new_map = np.unique(prb['chanMap'][good_chans], return_inverse=True)
-            prb['chanMap'][good_chans] = new_map
+        # and the channels that were not recorded (site_config recorded_channels)
+        prb, intan_chans = site_channels(prb, site_config)
+        # one row per column of the ephys binary / LFP, in that order: the LFP and the units
+        # refer to electrodes by row number
+        rows = np.argsort(prb['chanMap'])
+        nwbfile.add_electrode_column(name='intan_channel', description='Intan amplifier channel number (A-xxx)')
 
         # Add electrodes to the electrode group
         # for this experiment prb file, x is A-P, y is D-V
         # in the nwb file: +x is posterior +y is inferior +z is right
-        for (cid, ap, dv) in zip(prb['chanMap'][good_chans], prb['xc'][good_chans], prb['yc'][good_chans]):
+        for (cid, ap, dv, intan) in zip(prb['chanMap'][rows], prb['xc'][rows], prb['yc'][rows], intan_chans[rows]):
             nwbfile.add_electrode(
                     id = cid,
                     group=electrode_group,
@@ -231,6 +231,7 @@ class CreateSiteNWB(LocalTask):
                     z = float(ml),
                     imp = np.nan,
                     filtering = 'Intan RHD2000',
+                    intan_channel = int(intan),
                 )
             
         # save the nwb
@@ -367,6 +368,10 @@ class AddLFPNWB(LocalTask):
         
         with NWBHDF5IO(self.input()['site_nwb'].path, 'r+') as nwb_io:
             nwbfile = nwb_io.read()
+            if len(nwbfile.electrodes) != lfp_shape[1]:
+                raise ValueError("The NWB has %d electrodes but the LFP has %d channels. If some channels were "
+                                 "switched off in Intan, list the recorded ones in site_config recorded_channels."
+                                 % (len(nwbfile.electrodes), lfp_shape[1]))
             electrode_region = nwbfile.create_electrode_table_region(
                 region=list(range(lfp_shape[1])),
                 description="all electrodes",

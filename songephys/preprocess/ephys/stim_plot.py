@@ -198,7 +198,7 @@ def plot_stim_artifact_figures(read_raw, read_bin, raw_cols, fs, n_samples, even
     margin = int(round(window_margin_s * fs))
     for k, (w0, w1) in enumerate(events.get("extra_blank_windows") or []):
         a, b = max(0, int(w0) - margin), min(n_samples, int(w1) + margin)
-        title = "Manual blank window %d: %.3f-%.3f s (%.0f ms)" % (k, w0 / fs, w1 / fs, (w1 - w0) / fs * 1e3)
+        title = "Extra blank window %d: %.3f-%.3f s (%.0f ms)" % (k, w0 / fs, w1 / fs, (w1 - w0) / fs * 1e3)
         written.append(plot_window_figure(os.path.join(out_dir, "extra_blank_%02d.png" % k),
                                           read_r(a, b), read_b(a, b), np.arange(a, b) / fs,
                                           (w0 / fs, w1 / fs), names, title))
@@ -206,9 +206,114 @@ def plot_stim_artifact_figures(read_raw, read_bin, raw_cols, fs, n_samples, even
     for k, (on, w0, w1) in enumerate(zip(ea.get("onset_frame", []), ea.get("blank_start_frame", []),
                                          ea.get("blank_stop_frame", []))):
         a, b = max(0, int(w0) - margin), min(n_samples, int(w1) + margin)
-        title = ("Artefact without a TTL %d: jump at %.4f s - nominal blank %.1f ms before to %.1f ms after "
-                 "(longer on channels that stay on the rail)" % (k, on / fs, (on - w0) / fs * 1e3, (w1 - on) / fs * 1e3))
+        src = (ea.get("source") or [])[k] if k < len(ea.get("source") or []) else "manual"
+        title = ("Artefact without a TTL %d (%s): jump at %.4f s - nominal blank %.1f ms before to %.1f ms after "
+                 "(longer on channels that stay on the rail)" % (k, src, on / fs, (on - w0) / fs * 1e3, (w1 - on) / fs * 1e3))
         written.append(plot_window_figure(os.path.join(out_dir, "extra_artifact_%02d.png" % k),
                                           read_r(a, b), read_b(a, b), np.arange(a, b) / fs,
                                           (w0 / fs, w1 / fs), names, title))
     return written
+
+
+def fill_depth_gaps(img, depth_um):
+    """Add NaN rows where sites are missing, so every row of (C, T) ``img`` is one site pitch
+
+    ``depth_um`` is sorted. Returned unchanged if sites share a depth (several columns or
+    shanks) or don't sit on a regular grid.
+    """
+    depth_um = np.asarray(depth_um, dtype=float)
+    steps = np.diff(depth_um)
+    if len(steps) == 0 or steps.min() <= 0:
+        return img, depth_um
+    pitch = steps.min()
+    row = (depth_um - depth_um[0]) / pitch
+    if not np.allclose(row, np.round(row), atol=1e-3):
+        return img, depth_um
+    row = np.round(row).astype(int)
+    full = np.full((row[-1] + 1, img.shape[1]), np.nan)
+    full[row] = img
+    return full, depth_um[0] + pitch * np.arange(row[-1] + 1)
+
+
+def _heatmap(ax, img, t_ms, depth_um, lim, cmap="RdBu_r"):
+    """Draw (C, T) ``img`` with channels already sorted by depth (missing sites grey); returns the image"""
+    img, depth_um = fill_depth_gaps(img, depth_um)
+    ax.set_facecolor("0.75")
+    dt = (t_ms[1] - t_ms[0]) if len(t_ms) > 1 else 1.0
+    dd = np.median(np.diff(depth_um)) if len(depth_um) > 1 else 1.0
+    im = ax.imshow(img, aspect="auto", origin="lower", cmap=cmap, vmin=-lim, vmax=lim, interpolation="nearest",
+                   extent=(t_ms[0] - dt / 2, t_ms[-1] + dt / 2, depth_um[0] - dd / 2, depth_um[-1] + dd / 2))
+    return im
+
+
+def plot_bout_heatmap(path, raw, binary, t_ms, blank_ms, depth_um, title, baseline_ms=(-2.0, -0.6),
+                      raw_zoom_uv=300.0, bin_lim_uv=None):
+    """One figure for a bout, all channels: heatmaps of the mean over pulses, channels by depth
+
+    raw, binary : (n_pulses, T, C) in microvolts, aligned to the pulse at t_ms = 0
+    depth_um : probe depth (y) of each of the C channels; rows are sorted by it
+    Panels: raw full scale (mV), raw clipped to +-raw_zoom_uv, binary (uV, scale from outside the blank).
+    """
+    order = np.argsort(depth_um, kind="stable")
+    depth = np.asarray(depth_um, dtype=float)[order]
+    base = (t_ms >= baseline_ms[0]) & (t_ms < baseline_ms[1])
+    if not base.any():
+        base = t_ms < 0
+    raw = raw - np.nanmedian(raw[:, base], axis=1, keepdims=True)
+    mr = np.nanmean(raw, axis=0)[:, order].T                       # (C, T)
+    mb = np.nanmean(binary, axis=0)[:, order].T
+    outside = (t_ms < blank_ms[0]) | (t_ms >= blank_ms[1])
+    if bin_lim_uv is None:
+        bin_lim_uv = _sym_limit(mb[:, outside], 20.0) / 1.3
+    fig, axes = _new_figure(1, 3, 15, 0.045 * len(depth) + 3.2)
+    panels = ((mr / 1e3, _sym_limit(mr / 1e3, 0.5) / 1.3, "mV", "Raw, before blanking (full scale)"),
+              (mr, raw_zoom_uv, "uV", "Raw, before blanking (clipped to +-%g uV)" % raw_zoom_uv),
+              (mb, bin_lim_uv, "uV", "Written to the binary (blanked, band-passed, referenced)"))
+    for ax, (img, lim, unit, head) in zip(axes[0], panels):
+        im = _heatmap(ax, img, t_ms, depth, lim)
+        for x in blank_ms:
+            ax.axvline(x, color="k", lw=0.6, ls="--")
+        ax.set_title(head, fontsize=8.5)
+        ax.set_xlabel("ms from stim TTL", fontsize=8)
+        cb = fig.colorbar(im, ax=ax, fraction=0.04, pad=0.02)
+        cb.ax.tick_params(labelsize=7)
+        cb.set_label("mean over pulses (%s)" % unit, fontsize=7.5)
+    axes[0, 0].set_ylabel("probe depth (um, 0 = tip)", fontsize=8)
+    fig.suptitle(title + "\nmean over pulses; dashed: nominal blanked window", fontsize=9.5, x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0, 1, 0.93))
+    fig.savefig(path, dpi=110)
+    return path
+
+
+def plot_bouts_heatmap_summary(path, means, t_ms, blank_ms, depth_um, titles, lim_uv=None, ncols=6):
+    """All bouts side by side: binary mean over pulses (C, T) per bout, channels by depth, one colour scale"""
+    order = np.argsort(depth_um, kind="stable")
+    depth = np.asarray(depth_um, dtype=float)[order]
+    means = [np.asarray(m)[order] for m in means]
+    outside = (t_ms < blank_ms[0]) | (t_ms >= blank_ms[1])
+    if lim_uv is None:
+        lim_uv = _sym_limit(np.concatenate([m[:, outside] for m in means], axis=1), 20.0) / 1.3
+    nrows = int(np.ceil(len(means) / ncols))
+    fig, axes = _new_figure(nrows, ncols, 2.6 * ncols + 1, (0.03 * len(depth) + 1.2) * nrows + 0.8)
+    im = None
+    for k, ax in enumerate(axes.ravel()):
+        if k >= len(means):
+            ax.set_visible(False)
+            continue
+        im = _heatmap(ax, means[k], t_ms, depth, lim_uv)
+        for x in blank_ms:
+            ax.axvline(x, color="k", lw=0.5, ls="--")
+        ax.set_title(titles[k], fontsize=8)
+        if k % ncols == 0:
+            ax.set_ylabel("depth (um)", fontsize=7.5)
+        if k // ncols == nrows - 1:
+            ax.set_xlabel("ms from stim TTL", fontsize=7.5)
+    fig.tight_layout(rect=(0, 0, 0.94, 0.95))
+    cax = fig.add_axes((0.95, 0.15, 0.012, 0.7))
+    cb = fig.colorbar(im, cax=cax)
+    cb.ax.tick_params(labelsize=7)
+    cb.set_label("binary, mean over pulses (uV)", fontsize=8)
+    fig.suptitle("Written to the binary (blanked, band-passed, referenced), all bouts; dashed: nominal blank",
+                 fontsize=9.5, x=0.01, ha="left")
+    fig.savefig(path, dpi=110)
+    return path

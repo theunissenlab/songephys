@@ -36,6 +36,7 @@ from ..preprocess.ephys.stim_artifact import (
     build_stim_events,
     empty_stim_events,
     find_extra_artifacts,
+    find_untriggered_jumps,
     save_stim_events,
     load_stim_events,
     stim_events_summary,
@@ -181,6 +182,10 @@ def load_site_recording(site_config, project_cfg, stream_name):
         if not all_intan_io:
             raise ValueError("site tmax %.3f s leaves no data" % tmax)
         print("Truncating %s at tmax = %.3f s (recording is %.3f s)" % (stream_name, tmax, total))
+    if stream_name == 'RHD2000 amplifier channel':
+        from ..preprocess.ephys.probes import check_recorded_channels
+        for rec in all_intan_io:
+            check_recorded_channels(site_config, rec.get_channel_ids())
     # concatenate the recording extractors in a single one
     return ConcatenateSegmentRecording(recording_list=all_intan_io)
 
@@ -1474,8 +1479,14 @@ class DetectStimEvents(luigi.Task):
 
         # artefacts without a TTL (extra_artifacts_s): locate the jump near each given time
         extra = find_extra_artifacts(read_amp, cfg, fs, n)
+        # artefacts without a TTL that nobody listed (auto_artifacts): scan the whole recording
+        auto = None
+        if cfg['auto_artifacts']:
+            print("Scanning %.0f s for untriggered jumps >= %.0f uV (auto_artifacts)"
+                  % (n / fs, cfg['auto_artifact_jump_uv']))
+            auto = find_untriggered_jumps(read_amp, fs, n, cfg, gain_uv=gain_uv, ttl_frames=rising + offset)
         events = build_stim_events(rising, falling, fs, n, cfg, score, peak_uv, digital_bit=bit,
-                                   extra_artifacts=extra)
+                                   extra_artifacts=extra, auto_artifacts=auto)
         save_stim_events(self.output().path, events)
         summary = stim_events_summary(events)
         logger.info(summary)
@@ -1678,7 +1689,7 @@ class GenerateSingleSiteMemmap(luigi.Task):
                          n_delivered=int(np.sum(stim_events['events']['delivered'])), n_blank_windows=len(blank),
                          n_extra_blank_windows=len(extra_blank))
         if len(extra_blank):
-            print("Blanking %d manual windows (extra_blank_s)" % len(extra_blank))
+            print("Blanking %d extra windows (extra_blank_s / multi-jump auto artefacts)" % len(extra_blank))
         if len(blank):
             fs = multirecording.get_sampling_frequency()
             if stim_events['num_samples'] != multirecording.get_num_samples(segment_index=0) or stim_events['sampling_rate'] != fs:
@@ -1742,6 +1753,7 @@ class GenerateSingleSiteMemmap(luigi.Task):
         # now save info
         info = get_recording_info(multirecording)
         info['stim_artifact'] = stim_info
+        info['channel_ids'] = [str(c) for c in multirecording.get_channel_ids()]   # one per column
 
         self.output()['info'].makedirs()
         with open(self.output()['info'].path, 'w') as f:

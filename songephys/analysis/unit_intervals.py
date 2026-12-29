@@ -81,4 +81,5 @@ def recording_duration(nwb):
         if name in nwb.acquisition:
             ts = nwb.acquisition[name]
             return ts.data.shape[0] / ts.rate
-    return float(np.max(nwb.units['spike_times'].data[:]))
+    # units['spike_times'] is the ragged column's index (spike counts); .target holds the times
+    return float(np.max(nwb.units['spike_times'].target.data[:]))

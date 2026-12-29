@@ -42,6 +42,12 @@ DEFAULTS = {
         # 'segmentwise' (songephys.npx.sync, handles triggered recordings) or 'tprime'
         'method': 'segmentwise',
     },
+    # {'window_ms': [-0.5, 2.0], 'line': 'stim'} blanks stim artefacts in a copy of the raw data
+    # before CatGT (songephys.npx.blank); None = off
+    'stim_blank': None,
+    # {'line': 5, 'code_dir': ...} adds intervals/playback_trials for sessions that list
+    # playback_logs (songephys.npx.playback); None = off. 'save_waveforms': True also stores the sounds
+    'playback': None,
     'catgt': {
         'path': '/home/brian/sglx_tools/CatGT-linux/runit.sh',
         'car_mode': 'gblcar',
@@ -130,6 +136,11 @@ class BirdConfig(object):
 
     def raw_run_dir(self, name):
         return Path(self.data['raw_dir']) / self.session(name)['run_g']
+
+    @property
+    def blanked_raw_dir(self):
+        """Where the stim-blanked copy of the raw runs goes (used by CatGT when stim_blank is set)."""
+        return Path(self.data['processed_dir']) / 'raw_stim_blanked'
 
     def ks_dir(self, name, probe=None):
         run = self.catgt_run(name, probe)

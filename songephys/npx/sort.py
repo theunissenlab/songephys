@@ -11,6 +11,7 @@ edges per stream); the clock is chosen when spike times are mapped. We write
   spike_times_sec.npy        spike times on the imec clock (seconds, tcat)
   spike_times_ni_sec.npy     spike times on the NI clock   (used for NWB)
   spike_times_ni_tprime.npy  TPrime with -tostream = NI sync edges (cross-check)
+  events.csv                 stim / other NI digital events on the imec clock (for phy)
 """
 import glob
 import os
@@ -45,8 +46,9 @@ def catgt_command(cfg, name):
     c = cfg['catgt']
     probes = ','.join(str(p) for p in s['probes'])
     t0, t1 = parse_trigger_range(cfg.raw_run_dir(name), s['run_g'], s['probes'][0], s['triggers'])
+    raw_dir = cfg.blanked_raw_dir if cfg['stim_blank'] else cfg['raw_dir']
     args = [
-        f"-dir={cfg['raw_dir']}", f"-run={name}", f"-g={s['gate']}", f"-t={t0},{t1}",
+        f"-dir={raw_dir}", f"-run={name}", f"-g={s['gate']}", f"-t={t0},{t1}",
         '-ni', '-ap', f'-prb={probes}', f"-{c['car_mode']}",
     ] + c['options'].split() + c['extractors'].split() + [f"-dest={cfg['processed_dir']}"]
     # Linux runit.sh takes all CatGT arguments as one string; CatGT.exe / runit.bat on Windows
@@ -65,7 +67,28 @@ class NPXTask(luigi.Task):
         return BirdConfig(self.config)
 
 
+class BlankStimRaw(NPXTask):
+    """Copy of the raw run with the stim artefacts blanked (stim_blank in the config)."""
+    def output(self):
+        return luigi.LocalTarget(str(self.cfg.blanked_raw_dir / (self.cfg.session(self.session)['run_g'] + '_blank_windows.csv')))
+
+    def run(self):
+        from .blank import blank_run
+        cfg = self.cfg
+        s = cfg.session(self.session)
+        t = parse_trigger_range(cfg.raw_run_dir(self.session), s['run_g'], s['probes'][0], s['triggers'])
+        df = blank_run(cfg, self.session, s['probes'], t, cfg.blanked_raw_dir)
+        df.to_csv(self.output().path, index=False)      # last: marks completion
+
+
 class RunCatGT(NPXTask):
+    def requires(self):
+        # not once CatGT has run, so the blanked copy can be deleted afterwards
+        run = self.cfg.catgt_run(self.session)
+        if self.cfg['stim_blank'] and not (run.ni_bin.exists() and run.ap_bin.exists()):
+            return BlankStimRaw(config=self.config, session=self.session)
+        return []
+
     def output(self):
         run = self.cfg.catgt_run(self.session)
         return {'ni_bin': luigi.LocalTarget(str(run.ni_bin)),
@@ -184,9 +207,31 @@ def run_tprime(cfg, run, ks_dir):
     return np.load(out).ravel()
 
 
+class ExportNPXSortEvents(NPXTask):
+    """events.csv in the sort folder (stim and other NI digital events) for phy's EventAlignedView.
+
+    Times are on the imec clock, like phy's spikes. Delete the file and rerun npx-sort to
+    refresh it, e.g. after adding stim_bouts to the config."""
+
+    def requires(self):
+        return AlignSpikesToNI(config=self.config, session=self.session)
+
+    def output(self):
+        return luigi.LocalTarget(str(self.cfg.ks_dir(self.session) / 'events.csv'))
+
+    def run(self):
+        from .events import session_events_table
+        cfg = self.cfg
+        df = session_events_table(cfg, self.session, build_ni_clock(cfg.catgt_run(self.session)))
+        path = self.output().path
+        df.to_csv(path + '.partial', index=False)
+        os.replace(path + '.partial', path)
+        print("Wrote %d events to %s: %s" % (len(df), path, df.event.value_counts().to_dict()))
+
+
 class SortSession(luigi.WrapperTask):
     config = luigi.Parameter()
     session = luigi.Parameter()
 
     def requires(self):
-        return AlignSpikesToNI(config=self.config, session=self.session)
+        return ExportNPXSortEvents(config=self.config, session=self.session)

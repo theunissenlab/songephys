@@ -129,6 +129,20 @@ class NWBIntervalsTarget(luigi.Target):
                 pass
         io.write(nwbfile)
         io.close()
+class NWBStimulusTarget(luigi.Target):
+    """Objects in stimulus/presentation"""
+    def __init__(self, nwbfile, *target_names):
+        self.path = nwbfile
+        self.target_names = target_names
+
+    def exists(self):
+        if not os.path.exists(self.path):
+            return False
+        with NWBHDF5IO(self.path, 'r') as io:
+            nwbfile = io.read()
+            return all([x in nwbfile.stimulus for x in self.target_names])
+
+
 class NWBProcessingTarget(luigi.Target):
     def __init__(self, nwbfile, processing_module, *target_names):
         self.path = nwbfile
